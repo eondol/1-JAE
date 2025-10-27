@@ -1,0 +1,1093 @@
+# ============================================================
+# 1-JAE 개발Cell_v1.18 — PART 1/2
+# (신뢰도 가드레일 + 전이 강제 QMAP + VAL 타이브레이커 + B′ 채택 강화 준비)
+#  - 본 파트 범위: 설정/입력/모델·메타/Calib Suite(B) + 동형감지
+#                 + 유틸/지표/QMAP + 신뢰도(ECE/Brier/Cap/벌점) 함수
+#  - 다음 파트: VAL 프레임 빌더 → TEST 정책(A′/B′) → LAST → 저장/요약 출력
+#  - 금지: y_last, y_test는 어떤 튜닝/선택에도 사용 금지(표시·평가 전용)
+# ============================================================
+
+import os, time, warnings, math
+warnings.filterwarnings("ignore")
+import numpy as np
+import pandas as pd
+from typing import Dict, Any, Tuple, List
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.metrics import precision_score
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.feature_selection import mutual_info_classif
+
+try:
+    from lightgbm import LGBMClassifier
+    _HAS_LGBM = True
+except Exception:
+    _HAS_LGBM = False
+try:
+    from xgboost import XGBClassifier
+    _HAS_XGB = True
+except Exception:
+    _HAS_XGB = False
+
+# =============================
+# 설정
+# =============================
+DATA_DIR = r"C:\Users\fulfi\OneDrive\바탕 화면\주식예측"
+BINARY_NAMES = ["골든크로스", "전환기준골든", "전환기준데드", "구름상단돌파", "양운"]
+Y_COL = "Y"; TICKER_COL = "Ticker"; DATE_COL = "Date"
+
+# --- VAL 목표/게이트 ---
+VAL_TAU_STRICT = 0.97
+VAL_MIN_SEL = 120
+VAL_TAU_FALLBACK = 0.95
+
+RULE_STAGES_A = [
+    {"PPV":0.97,  "COVER":5, "MAX_RULES":12},
+    {"PPV":0.965, "COVER":4, "MAX_RULES":16},
+    {"PPV":0.955, "COVER":3, "MAX_RULES":20},
+]
+RULE_STAGES_B = [
+    {"PPV":0.97,  "COVER":5, "MAX_RULES":18},
+    {"PPV":0.965, "COVER":4, "MAX_RULES":24},
+    {"PPV":0.955, "COVER":3, "MAX_RULES":28},
+]
+
+CONT_MI_K_A = 12
+CONT_MI_K_B = 20
+CONT_QS_A = np.unique(np.concatenate([np.linspace(0.90,0.97,8), np.linspace(0.971,0.995,10)])).tolist()
+CONT_QS_B = np.unique(np.concatenate([np.linspace(0.88,0.97,12), np.linspace(0.971,0.997,14)])).tolist()
+
+LAM_CAND_VAL  = [0.5, 1.0]
+LAM_CAND_TEST = [0.25, 0.5, 0.75, 1.0]
+K_GRID = [3,2,1,0]
+
+VETO_TOPK = 200
+VETO_THR_GRID = [round(x,2) for x in np.linspace(0.05,0.9,18)]
+
+PSI_ALERT = 1.0
+KS_ALERT  = 0.15
+
+# --- TEST/Last 목표 ---
+K_TARGET_TEST = 120
+
+# --- QMAP/확률 포화/신뢰도 가드레일(신규/강화) ---
+QMAP_GAIN_BASE = 1.25
+QMAP_GAIN_MAX  = 1.5
+QMAP_GAIN_TAIL_CAP = 1.1
+P_SOFT_CAP_TOP = 0.98         # 기존 cap(소프트)
+PROB_CAP_TEST  = 0.98         # 테스트경로 강제 cap(하드)
+
+# 채택 점수식 패널티 가중치(VAL에서 사용)
+ALPHA_THR = 0.05   # thr>0.999
+BETA_TIE  = 0.05   # tie≥100
+GAMMA_SH  = 0.05   # sharpness<=1e-4
+
+QUALITY_TIE_MAX = 100
+QUALITY_SH_MIN  = 1e-4
+THR_SAT = 0.999
+
+# 캘리브레이션 후보
+CALIB_TEMPS = [0.75, 1.0, 1.25]
+CALIB_USE_ISO10 = True
+CALIB_USE_ISO20 = True
+TAIL_Q_LOW, TAIL_Q_HIGH = 0.95, 0.99
+QMAP_STAGE2_RESID_TH = 0.30
+QMAP_STAGE2_W = 0.25  # LB_adj + (−resid*w)
+
+# 신뢰도/ECE/Brier 기반 상한·벌점 계수(신규)
+ECE_BINS = 15
+RELIABILITY_CAP_MIN   = 0.50   # LB_adj 최소 상한(아무리 좋아도 이보다 높게 못가진 않도록 하는 '최저선'이 아니라, '최저 상한' 개념)
+RELIABILITY_CAP_MAX   = 0.99   # LB_adj 최대 상한
+RELIABILITY_ECE_W     = 0.50   # ECE가 0.1이면 0.05만큼 상한을 깎는 등
+RELIABILITY_KS_W      = 0.20   # KS의 가중
+RELIABILITY_RESID_W   = 0.20   # QMAP resid 가중
+SHARPNESS_MIN_TEST    = 0.005  # 과신 포화 감지 기준(테스트)
+SHARPNESS_PENALTY     = 0.05   # 과신 시 LB_adj 추가 벌점
+
+# B′ 채택 강화 기준(다음 파트에서 사용)
+B_ADOPT_DELTA     = 0.02    # A′ 대비 최소 개선폭
+B_ADOPT_SH_MIN    = 0.02    # B′ 테스트 sharpness 최소 바닥
+B_ADOPT_ECE_DELTA = 0.01    # B′ ECE가 A′보다 악화 허용폭
+
+SEED = 20251025
+np.random.seed(SEED)
+
+# =============================
+# 입력
+# =============================
+DATE_STR = input("데이터 날짜 (yyyy-mm-dd): ").strip()
+assert DATE_STR, "날짜는 필수입니다. 예: 2025-09-15"
+
+SRC_PATH = os.path.join(DATA_DIR, f"datasheet({DATE_STR}).xlsx")
+OUT_PATH = os.path.join(DATA_DIR, f"1-JAE_개발Cell_v1.18_result_{DATE_STR}.xlsx")
+
+_t0 = time.time()
+assert os.path.exists(SRC_PATH), f"데이터 파일이 없습니다: {SRC_PATH}"
+df = pd.read_excel(SRC_PATH, sheet_name="Sheet1")
+last_y_df = pd.read_excel(SRC_PATH, sheet_name="Sheet2", header=None)
+last_y_df.columns = ["ticker","Y"]
+
+# 날짜/피처
+df[DATE_COL] = pd.to_datetime(df[DATE_COL], errors='coerce')
+assert df[DATE_COL].notna().all(), "Date 파싱 실패 값 존재 — yyyy-mm-dd 확인"
+max_date = df[DATE_COL].max()
+
+feature_cols = [c for c in df.columns if c not in [TICKER_COL, DATE_COL, Y_COL]]
+X_full = df[feature_cols].apply(pd.to_numeric, errors='coerce').copy()
+for bn in BINARY_NAMES:
+    if bn in X_full.columns:
+        X_full[bn] = (X_full[bn].fillna(0) > 0).astype(int)
+
+y_full = pd.to_numeric(df[Y_COL], errors='coerce').fillna(0).astype(int)
+
+mask_last = df[DATE_COL] == max_date
+last_block = df.loc[mask_last].reset_index(drop=True)
+assert len(last_block)==200, f"마지막날 행수는 200이어야 합니다. 현재 {len(last_block)}"
+
+model_df = df.loc[~mask_last].sort_values(DATE_COL).reset_index(drop=True)
+X_all = model_df[feature_cols].apply(pd.to_numeric, errors='coerce').copy()
+for bn in BINARY_NAMES:
+    if bn in X_all.columns:
+        X_all[bn] = (X_all[bn].fillna(0) > 0).astype(int)
+
+y_all = pd.to_numeric(model_df[Y_COL], errors='coerce').fillna(0).astype(int)
+
+n = len(model_df)
+idx_train_end = int(n*0.6)
+idx_val_end   = int(n*0.8)
+X_train = X_all.iloc[:idx_train_end]; y_train = y_all.iloc[:idx_train_end]
+X_val   = X_all.iloc[idx_train_end:idx_val_end]; y_val   = y_all.iloc[idx_train_end:idx_val_end]
+X_test  = X_all.iloc[idx_val_end:];             y_test  = y_all.iloc[idx_val_end:]  # 보고용(튜닝불가)
+
+preproc = Pipeline([
+    ("impute", SimpleImputer(strategy="median")),
+    ("scale",  StandardScaler(with_mean=True, with_std=True)),
+])
+
+# =============================
+# 모델군 + 메타/캘리(A)
+# =============================
+HGB = HistGradientBoostingClassifier(random_state=SEED, early_stopping=True, max_depth=7, learning_rate=0.03, max_iter=1100)
+models = [("hgb", HGB)]
+if _HAS_LGBM:
+    models.append(("lgb", LGBMClassifier(random_state=SEED, n_estimators=1700, learning_rate=0.025, num_leaves=127, subsample=0.8, colsample_bytree=0.8, reg_alpha=0.2, reg_lambda=0.8)))
+if _HAS_XGB:
+    models.append(("xgb", XGBClassifier(random_state=SEED, tree_method="hist", eval_metric="logloss", n_estimators=1700, learning_rate=0.025, max_depth=7, subsample=0.8, colsample_bytree=0.8, reg_alpha=0.2, reg_lambda=1.0)))
+models.append(("enet", LogisticRegression(penalty="elasticnet", solver="saga", l1_ratio=0.5, C=0.6, max_iter=1400, random_state=SEED)))
+
+def fit_predict_proba(est, Xtr, ytr, Xva):
+    pipe = Pipeline([("pre", preproc), ("clf", est)])
+    pipe.fit(Xtr, ytr)
+    try:
+        p = pipe.predict_proba(Xva)[:,1]
+    except Exception:
+        s = pipe.decision_function(Xva)
+        p = (s - s.min())/(s.max() - s.min() + 1e-9)
+    return pipe, p
+
+val_scores=[]; infos=[]
+for name,est in models:
+    pipe, pva = fit_predict_proba(est, X_train, y_train, X_val)
+    infos.append({"name":name, "pipe":pipe, "p_va":pva})
+    val_scores.append(pva)
+val_scores = np.column_stack(val_scores)
+
+# rank-stacking + 기본 isotonic(top10%) → A용 p_meta_A
+ranks = np.apply_along_axis(lambda x:(pd.Series(x).rank(method='average').values-1)/(len(x)-1+1e-9),0,val_scores)
+meta = LogisticRegression(penalty="l2", C=1.0, max_iter=1200, random_state=SEED)
+meta.fit(ranks, y_val.values)
+p_meta_raw = meta.predict_proba(ranks)[:,1]
+
+try:
+    cutoff = np.quantile(p_meta_raw, 0.90)
+    top_mask = p_meta_raw>=cutoff
+    cal_A = CalibratedClassifierCV(estimator=meta, method="isotonic", cv="prefit")
+    cal_A.fit(ranks[top_mask], y_val.values[top_mask])
+    p_meta_A = cal_A.predict_proba(ranks)[:,1]
+    CAL_NAME_A = "isotonic_top10%"; META_CAL_A = cal_A
+except Exception:
+    p_meta_A = p_meta_raw; CAL_NAME_A = "none"; META_CAL_A=None
+
+# =============================
+# Calib Suite(B) + 동형감지 강제분화
+# =============================
+calib_candidates = []  # (name, p_meta)
+
+# isotonic @ top20%
+if CALIB_USE_ISO20:
+    try:
+        cutoff20 = np.quantile(p_meta_raw, 0.80)
+        m20 = p_meta_raw>=cutoff20
+        cal20 = CalibratedClassifierCV(estimator=meta, method="isotonic", cv="prefit")
+        cal20.fit(ranks[m20], y_val.values[m20])
+        calib_candidates.append(("isotonic_top20%", cal20.predict_proba(ranks)[:,1]))
+    except Exception:
+        pass
+
+# temp scaling T∈CALIB_TEMPS
+z_raw = np.log(np.clip(p_meta_raw,1e-9,1-1e-9) / np.clip(1-p_meta_raw,1e-9,1-1e-9))
+for T in CALIB_TEMPS:
+    pT = 1/(1+np.exp(-z_raw/float(T)))
+    calib_candidates.append((f"temp_T={T}", pT))
+
+# 포함: A 기본안도 후보에 넣어 공정 비교
+calib_candidates.append((CAL_NAME_A, p_meta_A))
+
+# Tail AUC & τ(=0.95) 잠금 & sharpness 기준으로 최종 B 보정 선택
+def tail_auc_q(p: np.ndarray, q_lo=TAIL_Q_LOW, q_hi=TAIL_Q_HIGH):
+    qs = np.linspace(q_lo, q_hi, 21)
+    vals=[]
+    for q in qs:
+        top = np.mean(p[p>=np.quantile(p,q)]) if len(p)>0 else 0.0
+        nxt_mask = (p>=np.quantile(p,max(0.0,q-0.01))) & (p<np.quantile(p,q))
+        nxt = float(np.mean(p[nxt_mask])) if nxt_mask.any() else 0.0
+        vals.append(top-nxt)
+    return float(np.mean(vals))
+
+best_B_cal=None
+for nm, p_cand in calib_candidates:
+    # τ잠금에서 k와 thr, sharpness
+    def _sel(p):
+        k, best_thr = (0, None)
+        idx = np.argsort(-p); tp=fp=0; best_k=0; best_thr=None
+        for k2,i in enumerate(idx, start=1):
+            if y_val.iloc[i]==1: tp+=1
+            else: fp+=1
+            ppv = tp/max(1,(tp+fp))
+            if ppv>=VAL_TAU_FALLBACK:
+                if k2>=VAL_MIN_SEL and k2>best_k:
+                    best_k=k2; best_thr=p[idx[k2-1]]
+                elif best_k==0:
+                    best_k=k2; best_thr=p[idx[k2-1]]
+        return best_k, best_thr
+    kB, thrB = _sel(p_cand)
+    if (kB or 0)==0 or thrB is None:
+        score=-1
+    else:
+        # sharpness
+        q_top=0.99; q_next=0.98
+        v_top=np.mean(p_cand[p_cand>=np.quantile(p_cand,q_top)]) if len(p_cand)>0 else 0.0
+        band=(p_cand>=np.quantile(p_cand,q_next)) & (p_cand<np.quantile(p_cand,q_top))
+        v_next=float(np.mean(p_cand[band])) if band.any() else 0.0
+        sharp=float(v_top - v_next)
+        score = 1000*tail_auc_q(p_cand) + 10*sharp + (kB>=VAL_MIN_SEL)
+    if (best_B_cal is None) or (score > best_B_cal[0]):
+        best_B_cal=(score, nm, p_cand)
+
+CAL_NAME_B = best_B_cal[1]; p_meta_B = best_B_cal[2]
+
+# --- Degeneracy check: if B ~ A, force alternate candidate ---
+def _spearman_from_scores(pa, pb):
+    ra = pd.Series(pa).rank(method='average').values
+    rb = pd.Series(pb).rank(method='average').values
+    ra = (ra - ra.mean()) / (ra.std() + 1e-9)
+    rb = (rb - rb.mean()) / (rb.std() + 1e-9)
+    return float(np.clip(np.dot(ra, rb) / (len(ra)-1+1e-9), -1, 1))
+
+def _topk_overlap(pa, pb, k):
+    ia = np.argsort(-pa)[:k]; ib = np.argsort(-pb)[:k]
+    return float(len(set(ia) & set(ib)) / max(1, k))
+
+spAB = _spearman_from_scores(p_meta_A, p_meta_B)
+ovAB = _topk_overlap(p_meta_A, p_meta_B, VAL_MIN_SEL)
+if (spAB > 0.999) and (ovAB > 0.99):
+    best_alt = (spAB, CAL_NAME_B, p_meta_B)
+    for nm, pc in calib_candidates:
+        if nm == CAL_NAME_B: continue
+        s = _spearman_from_scores(p_meta_A, pc)
+        o = _topk_overlap(p_meta_A, pc, VAL_MIN_SEL)
+        if (s < best_alt[0]) or ((abs(s-best_alt[0])<1e-6) and (o < ovAB)):
+            best_alt = (s, nm, pc)
+    CAL_NAME_B = best_alt[1]; p_meta_B = best_alt[2]
+
+# =============================
+# 유틸 · 지표 · QMAP
+# =============================
+def select_topk_under_tau(p: np.ndarray, y: pd.Series, tau: float, min_sel: int=1) -> Tuple[int, float]:
+    idx = np.argsort(-p)
+    tp=0; fp=0; best_k=0; best_thr=None
+    for k, i in enumerate(idx, start=1):
+        if y.iloc[i]==1: tp+=1
+        else: fp+=1
+        ppv = tp/max(1,(tp+fp))
+        if ppv>=tau:
+            if k>=min_sel and k>best_k:
+                best_k=k; best_thr=p[idx[k-1]]
+            elif best_k==0:
+                best_k=k; best_thr=p[idx[k-1]]
+    return best_k, (float(best_thr) if best_thr is not None else None)
+
+def logit(p): 
+    p=np.clip(p,1e-9,1-1e-9); 
+    return np.log(p/(1-p))
+def inv_logit(z): 
+    return 1/(1+np.exp(-z))
+
+def apply_softgate_scores(p, pass_count, K, lam):
+    z = logit(p); penal = (pass_count < K).astype(float)
+    return inv_logit(z - lam*penal)
+
+# Prior-shift(EM)
+def em_prior_shift(p, pi_init=None, max_iter=50, eps=1e-6):
+    p=np.clip(p,1e-6,1-1e-6)
+    if pi_init is None: pi = float(np.mean(p))
+    else: pi = float(np.clip(pi_init,1e-6,1-1e-6))
+    for _ in range(max_iter):
+        num = p * pi; den = num + (1-p) * (1-pi); r = num/den
+        pi_new = float(np.mean(r))
+        if abs(pi_new - pi) < eps: break
+        pi = pi_new
+    r = (p * pi) / (p * pi + (1-p) * (1-pi))
+    return r, pi
+
+# Divergence
+def psi_quantile_bins(a, b, bins=20):
+    a=np.asarray(a); b=np.asarray(b)
+    qs=np.linspace(0,1,bins+1)
+    edges=np.quantile(a, qs)
+    edges[0]-=1e-9; edges[-1]+=1e-9
+    ha,_=np.histogram(a, bins=edges); hb,_=np.histogram(b, bins=edges)
+    pa=np.clip(ha/ha.sum(),1e-12,1); pb=np.clip(hb/hb.sum(),1e-12,1)
+    return float(((pa-pb)*np.log(pa/pb)).sum())
+
+def psi_uniform_bins(a, b, bins=20):
+    a=np.asarray(a); b=np.asarray(b)
+    edges=np.linspace(min(a.min(),b.min())-1e-9, max(a.max(),b.max())+1e-9, bins+1)
+    ha,_=np.histogram(a, bins=edges); hb,_=np.histogram(b, bins=edges)
+    pa=np.clip(ha/ha.sum(),1e-12,1); pb=np.clip(hb/hb.sum(),1e-12,1)
+    return float(((pa-pb)*np.log(pa/pb)).sum())
+
+def js_divergence(a, b, bins=200):
+    a=np.asarray(a); b=np.asarray(b)
+    edges=np.linspace(0,1,bins+1)
+    pa,_=np.histogram(a, bins=edges, density=True)
+    pb,_=np.histogram(b, bins=edges, density=True)
+    pa=pa/pa.sum(); pb=pb/pb.sum()
+    m=0.5*(pa+pb)
+    def kld(p,q):
+        p=np.clip(p,1e-12,1); q=np.clip(q,1e-12,1)
+        return float((p*np.log(p/q)).sum())
+    return 0.5*kld(pa,m)+0.5*kld(pb,m)
+
+# Q-Map
+def qmap_prepare(p_src):
+    qs = np.linspace(0.0,1.0,101); qv = np.quantile(p_src, qs); return qs, qv
+
+def qpos_lookup(x, grid_x, grid_q):
+    idx = np.searchsorted(grid_x, x, side='right'); idx = np.clip(idx, 1, len(grid_x)-1)
+    x0,x1 = grid_x[idx-1], grid_x[idx]; q0,q1 = grid_q[idx-1], grid_q[idx]
+    w = 0.0 if x1==x0 else (x - x0)/(x1 - x0); return q0*(1-w) + q1*w
+
+def inv_from_q(q, qs_src, qv_src):
+    idx = np.searchsorted(qs_src, q, side='right'); idx = np.clip(idx, 1, len(qs_src)-1)
+    q0,q1 = qs_src[idx-1], qs_src[idx]; v0,v1 = qv_src[idx-1], qv_src[idx]
+    w = 0.0 if q1==q0 else (q - q0)/(q1 - q0); return v0*(1-w) + v1*w
+
+# 국부 QMAP (중앙 gain, 테일 gain 캡)
+def qmap_apply_gain_local(p_tgt, qs_src, qv_src, gain_mid=1.3, gain_tail=1.1, cap_top=P_SOFT_CAP_TOP, smooth=True):
+    qs_t = np.linspace(0.0,1.0,101); qv_t = np.quantile(p_tgt, qs_t)
+    qpos = np.array([qpos_lookup(x, qv_t, qs_t) for x in p_tgt])
+    gains = np.where((qpos<0.05)|(qpos>0.95), gain_tail, gain_mid)
+    mapped = np.array([inv_from_q(q, qs_src, qv_src) for q in qpos])
+    if smooth:
+        k=3; s=np.convolve(mapped, np.ones(k)/k, mode='same'); mapped = 0.5*mapped + 0.5*s
+    out = p_tgt + gains*(mapped - p_tgt)
+    out = np.minimum(np.clip(out, 0.0, 1.0), cap_top)
+    resid = float(np.mean(np.abs(mapped - p_tgt)))
+    return out, mapped, resid
+
+# Stage2: spline-monotone 근사(간단 버전; piecewise-linear monotone)
+def qmap_apply_spline_monotone(p_tgt, qs_src, qv_src, cap_top=P_SOFT_CAP_TOP):
+    qs_t = np.linspace(0.0,1.0,101); qv_t = np.quantile(p_tgt, qs_t)
+    qpos = np.array([qpos_lookup(x, qv_t, qs_t) for x in p_tgt])
+    mapped = np.array([inv_from_q(q, qs_src, qv_src) for q in qpos])
+    out = np.minimum(np.clip(mapped, 0.0, 1.0), cap_top)
+    resid = float(np.mean(np.abs(mapped - p_tgt)))
+    return out, mapped, resid
+
+# 정확 Top-K 선택(동점 제거)
+def exact_topk(p_soft: np.ndarray, k: int, secondary: np.ndarray=None) -> np.ndarray:
+    n=len(p_soft); k=max(0,min(k,n))
+    if secondary is None:
+        secondary = np.arange(n)
+    idx = np.lexsort((-secondary, -p_soft))
+    keep = idx[:k]
+    pred = np.zeros(n, dtype=bool)
+    pred[keep]=True
+    return pred
+
+# =============================
+# 신뢰도 관련 함수(ECE/Brier/상한/벌점)
+# =============================
+def _bin_indices(p, bins=ECE_BINS):
+    edges = np.linspace(0,1,bins+1)
+    idx = np.digitize(np.clip(p,0,1), edges) - 1
+    idx = np.clip(idx, 0, bins-1)
+    return idx, edges
+
+def ece_score(p: np.ndarray, y: np.ndarray, bins:int=ECE_BINS) -> float:
+    # Expected Calibration Error
+    p = np.asarray(p); y = np.asarray(y)
+    idx, edges = _bin_indices(p, bins)
+    ece=0.0; n=len(p)
+    for b in range(bins):
+        m = (idx==b)
+        if not np.any(m): continue
+        conf = float(np.mean(p[m]))
+        acc  = float(np.mean(y[m]))
+        w = float(np.mean(m))
+        ece += w*abs(conf-acc)
+    return float(ece)
+
+def brier_score(p: np.ndarray, y: np.ndarray) -> float:
+    p = np.asarray(p); y = np.asarray(y)
+    return float(np.mean((p - y)**2))
+
+def reliability_cap(lb_adj: float, ece_val: float, ks: float, resid: float) -> float:
+    # 신뢰도 상한: 예) cap = 0.99 - (ECE*0.5 + KS*0.2 + resid*0.2), 하한=RELIABILITY_CAP_MIN, 상한=RELIABILITY_CAP_MAX
+    cap = RELIABILITY_CAP_MAX - (RELIABILITY_ECE_W*ece_val + RELIABILITY_KS_W*ks + RELIABILITY_RESID_W*resid)
+    cap = float(np.clip(cap, RELIABILITY_CAP_MIN, RELIABILITY_CAP_MAX))
+    return float(min(lb_adj, cap))
+
+def apply_prob_cap(p: np.ndarray, cap: float=PROB_CAP_TEST) -> np.ndarray:
+    return np.minimum(np.asarray(p), float(cap))
+
+def sharpness_band(p_soft: np.ndarray, q_top=0.99, q_next=0.98) -> float:
+    if len(p_soft)==0: return 0.0
+    v_top=np.mean(p_soft[p_soft>=np.quantile(p_soft,q_top)]) if len(p_soft)>0 else 0.0
+    band=(p_soft>=np.quantile(p_soft,q_next)) & (p_soft<np.quantile(p_soft,q_top))
+    v_next=float(np.mean(p_soft[band])) if band.any() else 0.0
+    return float(v_top - v_next)
+
+def apply_sharpness_penalty(lb_adj: float, sharp: float, min_sh: float=SHARPNESS_MIN_TEST, penalty: float=SHARPNESS_PENALTY) -> float:
+    if sharp < min_sh:
+        return max(0.0, lb_adj - penalty)
+    return lb_adj
+
+# ============================================================
+# 1-JAE 개발Cell_v1.18 — PART 2/2
+# (VAL 프레임 빌더 → TEST 정책(A′/B′ 강화판) → LAST → 저장/요약 출력)
+#  - PART 1/2에서 정의된 변수/함수들을 사용합니다.
+#  - 유의: y_test, y_last는 '선택/튜닝'에는 사용하지 않고 '평가/보고'에만 사용.
+# ============================================================
+
+from math import sqrt
+
+# =============================
+# VAL 프레임 빌더 (누적 규칙 + 게이트 + 점수화) + 타이브레이커 강화
+# =============================
+def mine_rules_once(Xtr, ytr, Xva, yva, ppv_min, cover_min, max_rules, cont_mi_k, cont_qs):
+    rules=[]
+    # 간단 트리 리프 규칙
+    dt = DecisionTreeClassifier(max_depth=3, min_samples_leaf=max(cover_min,3), random_state=SEED)
+    dt.fit(Xtr, ytr)
+    leaf_val = dt.apply(Xva)
+    for lid in np.unique(leaf_val):
+        m = (leaf_val==lid); cov=int(m.sum())
+        if cov<cover_min: continue
+        ppv=float(yva[m].mean()) if cov>0 else 0.0
+        if ppv>=ppv_min:
+            rules.append({"type":"tree","lid":int(lid),"cov":cov,"ppv":ppv})
+
+    # 바이너리 1-핫 규칙
+    for bn in BINARY_NAMES:
+        if bn in Xva.columns:
+            m=(Xva[bn].values==1); cov=int(m.sum())
+            if cov<cover_min: continue
+            ppv=float(yva[m].mean()) if cov>0 else 0.0
+            if ppv>=ppv_min:
+                rules.append({"type":"bin1","feat":bn,"cov":cov,"ppv":ppv})
+
+    # 연속 q-컷 규칙(상위 MI k개만)
+    try:
+        mi = mutual_info_classif(Xva.fillna(0), yva, random_state=SEED)
+        top_feats=[c for c in pd.Series(mi,index=Xva.columns).sort_values(ascending=False).index[:cont_mi_k] if c not in BINARY_NAMES]
+    except Exception:
+        top_feats=[]
+    for c in top_feats:
+        arr=Xva[c].values
+        for q in cont_qs:
+            thr=np.nanquantile(arr,q); m=(arr>=thr); cov=int(m.sum())
+            if cov<cover_min: continue
+            ppv=float(yva[m].mean()) if cov>0 else 0.0
+            if ppv>=ppv_min:
+                rules.append({"type":"cont_q","feat":c,"q":float(q),"thr":float(thr),"cov":cov,"ppv":ppv})
+
+    rules=sorted(rules,key=lambda r:(r["ppv"]*sqrt(max(1,r.get("cov",1)))),reverse=True)[:max_rules]
+
+    # 밸리데이션 패스 정보
+    if not rules:
+        mask_val_any=np.ones(len(X_val),dtype=bool)
+        pass_count=np.ones(len(X_val),dtype=int)*999
+    else:
+        masks=[]
+        for r in rules:
+            if r["type"]=="tree":
+                m=(leaf_val==r["lid"])
+            elif r["type"]=="bin1":
+                m=(Xva[r["feat"]].values==1)
+            else:
+                m=(Xva[r["feat"]].values>=r["thr"])
+            masks.append(m)
+        mask_val_any=np.zeros(len(X_val),dtype=bool)
+        pass_count=np.zeros(len(X_val),dtype=int)
+        for m in masks:
+            mask_val_any|=m; pass_count+=m.astype(int)
+
+    return {"rules":rules, "mask_val":mask_val_any, "pass_count":pass_count}
+
+def build_val_frame(case: str, rule_stages, cont_mi_k, cont_qs, lam_cand, *, p_meta_active):
+    # 규칙 채집: 스테이지 합집합(누적) + pass_count 합산
+    RULES_all=[]; RULE_PASS_COUNT=np.zeros(len(X_val),dtype=int)
+    VAL_rule_cover=0; mask_union = np.zeros(len(X_val), dtype=bool)
+    for st in rule_stages:
+        pack = mine_rules_once(X_train,y_train,X_val,y_val, st['PPV'], st['COVER'], st['MAX_RULES'], cont_mi_k, cont_qs)
+        RULES_all += pack['rules']
+        mask_union |= pack['mask_val']
+        RULE_PASS_COUNT += pack['pass_count']
+        VAL_rule_cover = int(mask_union.sum())
+        if VAL_rule_cover >= VAL_MIN_SEL: break
+    RULES = RULES_all[:max([st['MAX_RULES'] for st in rule_stages])]
+
+    # 파라미터 탐색
+    best = {"tau":VAL_TAU_FALLBACK, "lam":1.0, "K":1, "thr":None, "k":0, "ppv":0.0}
+    for tau in [VAL_TAU_STRICT, VAL_TAU_FALLBACK]:
+        min_sel = VAL_MIN_SEL if tau==VAL_TAU_STRICT else 1
+        for K in K_GRID:
+            for lam in lam_cand:
+                p_soft = apply_softgate_scores(p_meta_active, RULE_PASS_COUNT, K, lam)
+                k, thr = select_topk_under_tau(p_soft, y_val, tau, min_sel)
+                if k>0 and thr is not None:
+                    pred_tmp = (p_soft >= thr)
+                    ppv_tmp = precision_score(y_val, pred_tmp, zero_division=0)
+                    # 점수화(게이트 조건 충족 시)
+                    q_top=0.99; q_next=0.98
+                    v_top=np.mean(p_soft[p_soft>=np.quantile(p_soft,q_top)]) if len(p_soft)>0 else 0.0
+                    band=(p_soft>=np.quantile(p_soft,q_next)) & (p_soft<np.quantile(p_soft,q_top))
+                    v_next=float(np.mean(p_soft[band])) if band.any() else 0.0
+                    sharp=float(v_top - v_next)
+                    tie=int(np.sum(np.isclose(p_soft, thr)))
+                    ok = (ppv_tmp>=VAL_TAU_FALLBACK and (k>=VAL_MIN_SEL if tau==VAL_TAU_STRICT else True)
+                          and sharp>=QUALITY_SH_MIN and tie<=QUALITY_TIE_MAX and thr<=THR_SAT)
+                    cand = (ppv_tmp, k, sharp, -tie) if ok else (-1,-1,-1,-1)
+                    best_key = (best['ppv'], best['k'], 0.0, 0.0)
+                    if cand > best_key:
+                        best.update({"tau":tau, "lam":lam, "K":K, "thr":thr, "k":k, "ppv":ppv_tmp,
+                                     "sharp":sharp, "tie":tie})
+
+    lam=best['lam']; K=best['K']; thr=best['thr']; tau=best['tau']
+    p_soft = apply_softgate_scores(p_meta_active, RULE_PASS_COUNT, K, lam)
+    
+    # --- [안전 Fallback] thr가 None이면 강제 임계치 설정 ---
+    if (thr is None) or (not np.isfinite(thr)):
+        # 1차: 완화된 τ로 재시도
+        k_fb, thr_fb = select_topk_under_tau(p_soft, y_val, VAL_TAU_FALLBACK, 1)
+        if thr_fb is not None:
+            thr = float(thr_fb)
+        else:
+            # 2차: 최소 sel을 보장하는 상위 k 기반 임계치
+            k_target = max(1, min(VAL_MIN_SEL, len(p_soft)))
+            idx_desc = np.argsort(-p_soft)
+            thr = float(p_soft[idx_desc[k_target-1]])
+    
+    pred = (p_soft>=thr)
+
+    # veto(간결)
+    veto_used=0; veto_thr_used=None
+    try:
+        idx_top = np.argsort(-p_meta_active)[:min(VETO_TOPK,len(p_meta_active))]
+        Xv_top = X_val.iloc[idx_top]; yv_top = y_val.iloc[idx_top]
+        y_veto = (yv_top.values==0).astype(int)
+        V = LogisticRegression(penalty="l2", C=1.0, max_iter=800, random_state=SEED)
+        pre_fitted = preproc.fit(X_train)
+        V.fit(preproc.transform(Xv_top), y_veto)
+        veto_score = V.predict_proba(preproc.transform(X_val))[:,1]
+        base_sel=pred.sum(); best_sel=base_sel; best_thr=thr; best_vt=None
+        idx_sorted=np.argsort(-p_soft)[:min(3000,len(p_soft))]; thr_cands=np.unique(p_soft[idx_sorted])
+        for vt in VETO_THR_GRID:
+            for th in thr_cands:
+                pred2=(p_soft>=th) & (veto_score<vt)
+                sel=int(pred2.sum())
+                if sel < (VAL_MIN_SEL if tau==VAL_TAU_STRICT else 1): continue
+                ppv=float(precision_score(y_val, pred2, zero_division=0))
+                if ppv>=tau and sel>best_sel:
+                    best_sel=sel; best_thr=float(th); best_vt=vt
+        if best_sel>base_sel:
+            veto_used=1; veto_thr_used=best_vt; thr=best_thr; pred=(p_soft>=thr) & (veto_score<veto_thr_used)
+    except Exception:
+        pass
+
+    ppv = precision_score(y_val, pred, zero_division=0)
+    sel = int(pred.sum())
+
+    # 프런티어 지표
+    q_top=0.99; q_next=0.98
+    v_top=np.mean(p_soft[p_soft>=np.quantile(p_soft,q_top)]) if len(p_soft)>0 else 0.0
+    band=(p_soft>=np.quantile(p_soft,q_next)) & (p_soft<np.quantile(p_soft,q_top))
+    v_next=float(np.mean(p_soft[band])) if band.any() else 0.0
+    sharp=float(v_top - v_next)
+    tie=int(np.sum(np.isclose(p_soft, thr)))
+
+    # tie-break용 테일 AUC
+    tailA = tail_auc_q(p_soft)
+
+    return {
+        "case":case, "lam":float(lam), "K":int(K), "thr":float(thr), "tau":float(tau),
+        "VAL_sel":sel, "VAL_ppv":float(ppv), "veto_used":int(veto_used), "veto_thr":(float(veto_thr_used) if (veto_used and veto_thr_used is not None) else None),
+        "p_soft":p_soft, "pred_val":pred, "sharp":float(sharp), "tie":int(tie), "tail_auc": float(tailA)
+    }
+
+A = build_val_frame("A", RULE_STAGES_A, CONT_MI_K_A, CONT_QS_A, LAM_CAND_VAL, p_meta_active=p_meta_A)
+B = build_val_frame("B", RULE_STAGES_B, CONT_MI_K_B, CONT_QS_B, LAM_CAND_VAL, p_meta_active=p_meta_B)
+BASE112 = build_val_frame("v1.12_base", RULE_STAGES_A, CONT_MI_K_A, CONT_QS_A, [1.0], p_meta_active=p_meta_A)
+
+def gate_ok(fr):
+    return (fr["VAL_ppv"]>=VAL_TAU_FALLBACK and fr["VAL_sel"]>=VAL_MIN_SEL and fr["sharp"]>=QUALITY_SH_MIN and fr["tie"]<=QUALITY_TIE_MAX and fr["thr"]<=THR_SAT)
+
+def score_val(fr):
+    ok = gate_ok(fr)
+    score = (fr["VAL_ppv"], fr["VAL_sel"], fr["sharp"], -fr["tie"]) if ok else (-1,-1,-1,-1)
+    return ok, score
+
+# VAL 채택: 점수 → 테일 AUC → sharpness 합으로 타이브레이커
+cands = []
+for fr in [A,B,BASE112]:
+    ok, sc = score_val(fr)
+    cands.append((sc, fr["tail_auc"], fr["sharp"], 1 if fr["case"]=="v1.12_base" else 0, fr))
+CHOSEN = sorted(cands, key=lambda x:(x[0], x[1], x[2], x[3]), reverse=True)[0][4]
+CHOSEN_NAME = CHOSEN["case"]
+
+# SoftFrontier95 (CHOSEN 기준)
+SoftF95_k, SoftF95_thr = select_topk_under_tau(CHOSEN["p_soft"], y_val, VAL_TAU_FALLBACK, 1)
+
+# =============================
+# Drift 프록시 (VAL→TEST 메타) — A 기준
+# =============================
+probs_test=[]
+for info in infos:
+    p = info["pipe"]
+    try: pr=p.predict_proba(X_test)[:,1]
+    except Exception:
+        s=p.decision_function(X_test); pr=(s-s.min())/(s.max()-s.min()+1e-9)
+    probs_test.append(pr)
+sc_test=np.column_stack(probs_test)
+ranks_test=np.apply_along_axis(lambda x:(pd.Series(x).rank(method='average').values-1)/(len(x)-1+1e-9),0,sc_test)
+if 'META_CAL_A' in globals() and (META_CAL_A is not None):
+    p_test_meta = META_CAL_A.predict_proba(ranks_test)[:,1]
+else:
+    p_test_meta = meta.predict_proba(ranks_test)[:,1]
+
+PSI_TEST_quant = psi_quantile_bins(CHOSEN["p_soft"], p_test_meta)
+PSI_TEST_uni   = psi_uniform_bins(CHOSEN["p_soft"], p_test_meta)
+JS_TEST        = js_divergence(CHOSEN["p_soft"], p_test_meta)
+
+def ks(a, b):
+    a=np.sort(a); b=np.sort(b)
+    na=len(a); nb=len(b)
+    ia=ib=0; cdf_a=cdf_b=0.0; dmax=0.0
+    while ia<na and ib<nb:
+        if a[ia]<=b[ib]: ia+=1; cdf_a=ia/na
+        else: ib+=1; cdf_b=ib/nb
+        dmax=max(dmax, abs(cdf_a-cdf_b))
+    return float(dmax)
+
+KS_TEST  = ks(CHOSEN["p_soft"], p_test_meta)
+DRIFT_ALERT = (PSI_TEST_quant>PSI_ALERT) or (KS_TEST>KS_ALERT)
+
+# Drift-safe: 임계 분위(q_val) & 목표(q_target)
+q_val_at_thr = float(np.mean(CHOSEN["p_soft"] <= CHOSEN["thr"]))
+q_val_at_thr = max(0.0, min(1.0, q_val_at_thr))
+N_test = len(X_test)
+q_target = 1.0 - (K_TARGET_TEST / max(1,N_test))
+q_apply = max(q_target, q_val_at_thr)
+
+# 상/하 가드 정책
+max_k_allowed = max(int(math.ceil(0.006 * N_test)), int(2*max(1,SoftF95_k)), 60)
+min_k_expected_TEST = max(1, int(round(0.5*max(1,SoftF95_k))))
+
+# Q-Map 준비 + VAL 신뢰도(ECE/Brier) 측정
+QS_src, QV_src = qmap_prepare(CHOSEN["p_soft"])  # 임계 직전 기준
+# VAL에서 메타확률(캘리 후)을 사용해 ECE/Brier 산출(정책 caps 계산에 사용; TEST 선택에는 사용 X)
+if 'META_CAL_A' in globals() and (META_CAL_A is not None):
+    p_val_meta = META_CAL_A.predict_proba(ranks)[:,1]
+else:
+    p_val_meta = meta.predict_proba(ranks)[:,1]
+ECE_VAL_meta   = ece_score(p_val_meta, y_val.values, bins=ECE_BINS)
+BRIER_VAL_meta = brier_score(p_val_meta, y_val.values)
+
+# === 누락된 함수 복구: LB 보정(임계/타이/샤프니스 패널티) ===
+def adj_lb(lb: float, thr: float, tie: int, sharp: float) -> float:
+    lb_adj = float(lb)
+    if thr > THR_SAT:
+        lb_adj -= ALPHA_THR
+    if tie >= QUALITY_TIE_MAX:
+        lb_adj -= BETA_TIE
+    if sharp <= QUALITY_SH_MIN:
+        lb_adj -= GAMMA_SH
+    return max(0.0, lb_adj)
+
+# =============================
+# 블록 적용(정책별) — 강제 확률캡 + 신뢰도 캡/벌점
+# =============================
+def apply_to_block(Xsrc, lam_override=None, block_kind="TEST",
+                   *, force_qmap=False, qmap_gain_mid=QMAP_GAIN_BASE, qmap_gain_tail=QMAP_GAIN_TAIL_CAP,
+                   ece_val_ref=0.0, ks_val=0.0):
+    # 1) 멤버 → 메타(A기준) → 캘리
+    probs=[]
+    for info in infos:
+        p = info["pipe"]
+        try: pr=p.predict_proba(Xsrc)[:,1]
+        except Exception:
+            s=p.decision_function(Xsrc); pr=(s-s.min())/(s.max()-s.min()+1e-9)
+        probs.append(pr)
+    scores=np.column_stack(probs)
+    ranks=np.apply_along_axis(lambda x:(pd.Series(x).rank(method='average').values-1)/(len(x)-1+1e-9),0,scores)
+    rank_meta = ranks.mean(axis=1)
+    p_final = META_CAL_A.predict_proba(ranks)[:,1] if ('META_CAL_A' in globals() and META_CAL_A is not None) else meta.predict_proba(ranks)[:,1]
+
+    # 2) prior shift
+    p_adj, pi_hat = em_prior_shift(p_final)
+
+    # 3) Q-Map(국부) — 전이 경고면 강제 적용
+    if force_qmap:
+        p_qmap, mapped, resid = qmap_apply_gain_local(p_adj, QS_src, QV_src, gain_mid=qmap_gain_mid, gain_tail=qmap_gain_tail)
+        p_pre = p_qmap; qmap_resid = float(resid)
+    else:
+        mapped = p_adj.copy(); p_pre = p_adj; qmap_resid = 0.0
+
+    # 3.5) 확률 하드 캡(테스트/라스트 공통)
+    if block_kind in ("TEST","LAST"):
+        p_pre = apply_prob_cap(p_pre, PROB_CAP_TEST)
+
+    # 4) 규칙 패스 카운트(간결: 1로 고정)
+    pass_count = np.ones(len(Xsrc),dtype=int)
+
+    # 5) 소프트게이트
+    lam_use = (lam_override if lam_override is not None else CHOSEN["lam"]) or 0.0
+    K_use = CHOSEN["K"]
+    z = logit(p_pre); penal=(pass_count < K_use).astype(float); p_soft = inv_logit(z - lam_use*penal)
+
+    # 6) 정확 Top-K 선택 (tie 제거)
+    target_k = int(round((1.0 - q_apply) * len(p_soft)))
+    k_raw = max(0, min(len(p_soft), target_k))
+    pred = exact_topk(p_soft, k_raw, secondary=rank_meta)
+
+    # 7) TEST 가드
+    guard_top=guard_down=0
+    if block_kind=="TEST":
+        if int(pred.sum()) < min_k_expected_TEST:
+            guard_down = 1
+            pred = exact_topk(p_soft, min_k_expected_TEST, secondary=rank_meta)
+        if int(pred.sum()) > max_k_allowed:
+            guard_top = 1
+            pred = exact_topk(p_soft, max_k_allowed, secondary=rank_meta)
+
+    # 8) 무감독 PPV 하한
+    sel = int(pred.sum())
+    if sel>0:
+        p_mean = float(np.mean(p_pre[pred]))
+        sd = math.sqrt(max(1e-9, p_mean*(1-p_mean)))
+        ppv_lb = max(0.0, p_mean - 1.96*sd/max(1,math.sqrt(sel)))
+    else:
+        p_mean = 0.0; ppv_lb = 0.0
+
+    # 9) 프런티어 품질 + 신뢰도 캡/벌점
+    sharp = sharpness_band(p_soft)
+    lb_adj = adj_lb(ppv_lb, float(np.quantile(p_soft, q_apply)), 0, sharp)
+    lb_adj = reliability_cap(lb_adj, ece_val_ref, ks_val, qmap_resid)      # 상한 클립
+    lb_adj = apply_sharpness_penalty(lb_adj, sharp, SHARPNESS_MIN_TEST, SHARPNESS_PENALTY)  # 과신 벌점
+
+    debug = {
+        "thr_val": float(np.quantile(p_soft, q_apply)),
+        "guard_top": int(guard_top),
+        "guard_down": int(guard_down),
+        "pi_hat": float(np.mean(p_adj)),
+        "top1_mean": float(np.mean(p_soft[p_soft>=np.quantile(p_soft,0.99)]) if len(p_soft)>0 else 0.0),
+        "next1_mean": float(np.mean(p_soft[(p_soft>=np.quantile(p_soft,0.98)) & (p_soft<np.quantile(p_soft,0.99))])) if len(p_soft)>0 else 0.0,
+        "sharpness": float(sharp),
+        "tie_count_at_thr": 0,
+        "qmap_resid": float(qmap_resid),
+    }
+    return pred, p_mean, ppv_lb, lb_adj, debug, rank_meta, p_pre, p_soft
+
+# =============================
+# TEST 정책 비교 (A′ vs B′ — 강제 QMAP, 캡/상한/벌점, 채택 2요건)
+# =============================
+# 공통 강제: 전이 경고면 A′/B′ 모두 QMAP 적용
+force_qmap_common = bool(DRIFT_ALERT or (KS_TEST>0.5))
+qmap_gain_Ap = min(QMAP_GAIN_BASE + (0.15 if KS_TEST>0.5 else 0.0), QMAP_GAIN_MAX)
+
+# A′
+best_Ap=None
+for lam in LAM_CAND_TEST:
+    predA, meanA, lbA, lbA_adj, dbgA, rankA, ppreA, psoftA = apply_to_block(
+        X_test, lam_override=lam, block_kind="TEST",
+        force_qmap=force_qmap_common, qmap_gain_mid=qmap_gain_Ap, qmap_gain_tail=QMAP_GAIN_TAIL_CAP,
+        ece_val_ref=ECE_VAL_meta, ks_val=KS_TEST
+    )
+    # Stage-2(QMAP) 조건부: 강전이/잔차 큰 날
+    if (dbgA["qmap_resid"] > QMAP_STAGE2_RESID_TH) or (KS_TEST > 0.7):
+        p2A, mapped2A, resid2A = qmap_apply_spline_monotone(ppreA, QS_src, QV_src)
+        p2A = apply_prob_cap(p2A, PROB_CAP_TEST)
+        z2A = logit(p2A); psoft2A = inv_logit(z2A)
+        target_k2A = int(round((1.0 - q_apply) * len(p2A)))
+        pred2A = exact_topk(psoft2A, target_k2A, secondary=rankA)
+        sel2A = int(pred2A.sum())
+        if sel2A>0:
+            mean2A = float(np.mean(p2A[pred2A])); sd2A = math.sqrt(max(1e-9, mean2A*(1-mean2A)))
+            lb2A = max(0.0, mean2A - 1.96*sd2A/max(1,math.sqrt(sel2A)))
+        else:
+            mean2A=0.0; lb2A=0.0
+        sharp2A = sharpness_band(psoft2A)
+        lb2A_adj = adj_lb(lb2A, float(np.quantile(psoft2A, q_apply)), 0, sharp2A)
+        lb2A_adj = reliability_cap(lb2A_adj, ECE_VAL_meta, KS_TEST, float(np.mean(np.abs(mapped2A - ppreA))))
+        lb2A_adj = apply_sharpness_penalty(lb2A_adj, sharp2A, SHARPNESS_MIN_TEST, SHARPNESS_PENALTY)
+        if lb2A_adj > lbA_adj:
+            predA, meanA, lbA, lbA_adj = pred2A, mean2A, lb2A, lb2A_adj
+            dbgA["sharpness"] = sharp2A
+    selA=int(predA.sum())
+    scoreA=(lbA_adj, selA)
+    if (best_Ap is None) or (scoreA > best_Ap[0]):
+        best_Ap=(scoreA, {"lam":lam, "pred":predA, "mean":meanA, "lb":lbA, "lb_adj":lbA_adj, "dbg":dbgA, "sel":selA, "policy":"A_prime"})
+
+# B′ — 보수 사다리 + 채택 2요건(개선폭 + sharpness 바닥)
+ladder_mults = [1, 2, 4] if (DRIFT_ALERT or KS_TEST>0.5) else [1,2,4,6,8,10]
+best_Bp=None
+for lam in [1.0]:
+    # Stage-1
+    predB, meanB, lbB, lbB_adj, dbgB, rankB, ppreB, psoftB = apply_to_block(
+        X_test, lam_override=lam, block_kind="TEST",
+        force_qmap=force_qmap_common, qmap_gain_mid=QMAP_GAIN_BASE, qmap_gain_tail=QMAP_GAIN_TAIL_CAP,
+        ece_val_ref=ECE_VAL_meta, ks_val=KS_TEST
+    )
+    selB=int(predB.sum())
+    # Stage-2 조건부
+    if dbgB["qmap_resid"]>QMAP_STAGE2_RESID_TH:
+        p2, mapped2, resid2 = qmap_apply_spline_monotone(ppreB, QS_src, QV_src)
+        p2 = apply_prob_cap(p2, PROB_CAP_TEST)
+        z2 = logit(p2); psoft2 = inv_logit(z2)
+        target_k2 = int(round((1.0 - q_apply) * len(p2)))
+        pred2 = exact_topk(psoft2, target_k2, secondary=rankB)
+        sel2=int(pred2.sum())
+        if sel2>0:
+            mean2 = float(np.mean(p2[pred2])); sd2 = math.sqrt(max(1e-9, mean2*(1-mean2)))
+            lb2 = max(0.0, mean2 - 1.96*sd2/max(1,math.sqrt(sel2)))
+        else:
+            mean2=0.0; lb2=0.0
+        sharp2 = sharpness_band(psoft2)
+        lb2_adj = adj_lb(lb2, float(np.quantile(psoft2, q_apply)), 0, sharp2)
+        lb2_adj = reliability_cap(lb2_adj, ECE_VAL_meta, KS_TEST, float(np.mean(np.abs(mapped2 - ppreB))))
+        lb2_adj = apply_sharpness_penalty(lb2_adj, sharp2, SHARPNESS_MIN_TEST, SHARPNESS_PENALTY)
+        if lb2_adj > lbB_adj:
+            predB, meanB, lbB, lbB_adj, selB = pred2, mean2, lb2, lb2_adj, sel2
+            psoftB = psoft2; rankB = rankB  # rank 동일 유지
+
+    # K-Ladder with monotone guard + 채택 2요건
+    best_local=(lbB_adj, selB)
+    best_pack={"lam":lam, "pred":predB, "mean":meanB, "lb":lbB, "lb_adj":lbB_adj, "dbg":dbgB, "sel":selB, "policy":"B_prime_ladder", "K_best":None, "monotone_pass":1}
+    for mul in ladder_mults:
+        k_override = int(max(1, min(max_k_allowed, mul*max(1,SoftF95_k))))
+        predK = exact_topk(psoftB, k_override, secondary=rankB)
+        selK = int(predK.sum())
+        if selK>0:
+            p_meanK = float(np.mean(ppreB[predK])); sdK = math.sqrt(max(1e-9, p_meanK*(1-p_meanK)))
+            lbK = max(0.0, p_meanK - 1.96*sdK/max(1,math.sqrt(selK)))
+        else:
+            p_meanK=0.0; lbK=0.0
+        sharpK = sharpness_band(psoftB)
+        lbK_adj = adj_lb(lbK, np.quantile(psoftB, q_apply), 0, sharpK)
+        lbK_adj = reliability_cap(lbK_adj, ECE_VAL_meta, KS_TEST, 0.0)  # ladder는 추가 변형 없이 resid~0 가정
+        lbK_adj = apply_sharpness_penalty(lbK_adj, sharpK, SHARPNESS_MIN_TEST, SHARPNESS_PENALTY)
+
+        # 단조 하락 guard
+        if (lbK_adj + 1e-6 < best_local[0]) and (selK>selB):
+            best_pack["monotone_pass"]=0
+            break
+
+        # A′ 대비 승격 2요건: 개선폭 + 샤프니스 바닥
+        A_lb_adj = best_Ap[1]["lb_adj"] if best_Ap is not None else -1
+        adopt_ok = (lbK_adj >= A_lb_adj + B_ADOPT_DELTA) and (sharpK >= B_ADOPT_SH_MIN)
+        cand=(lbK_adj, selK)
+        if adopt_ok and (cand>best_local):
+            best_local=cand
+            best_pack.update({"pred":predK, "mean":p_meanK, "lb":lbK, "lb_adj":lbK_adj, "sel":selK, "K_best":k_override})
+
+    if (best_Bp is None) or (best_local > best_Bp[0]):
+        best_Bp=(best_local, best_pack)
+
+# 최종 승자 선택
+cands_test = [best_Ap]
+if best_Bp is not None: cands_test.append(best_Bp)
+chosen_pack = sorted(cands_test, key=lambda x:x[0], reverse=True)[0][1]
+
+pred_test = chosen_pack["pred"]; TEST_pred = chosen_pack["sel"]
+ppv_pred_mean = chosen_pack["mean"]; ppv_pred_lb = chosen_pack["lb"]; ppv_pred_lb_adj = chosen_pack["lb_adj"]
+dbg_test = chosen_pack.get("dbg", {}); LAMBDA_CHOSEN = chosen_pack.get("lam", 1.0)
+TEST_policy = chosen_pack["policy"]
+K_best = chosen_pack.get("K_best", None)
+B_mono = chosen_pack.get("monotone_pass", 1)
+
+# 테스트 실측(보고용; 선택에는 사용 안 함)
+try:
+    TEST_PPV_true = precision_score(y_test, pred_test, zero_division=0)
+except Exception:
+    TEST_PPV_true = float('nan')
+
+# =============================
+# LAST (정책 동일, 가드OFF + 확률 캡 유지)
+# =============================
+last_X = last_block[feature_cols].apply(pd.to_numeric, errors='coerce').copy()
+for bn in BINARY_NAMES:
+    if bn in last_X.columns:
+        last_X[bn]=(last_X[bn].fillna(0)>0).astype(int)
+
+pred_last, last_ppv_pred_mean, last_ppv_pred_lb, last_lb_adj, dbg_last, _, _, _ = apply_to_block(
+    last_X, lam_override=LAMBDA_CHOSEN, block_kind="LAST",
+    force_qmap=force_qmap_common, qmap_gain_mid=qmap_gain_Ap, qmap_gain_tail=QMAP_GAIN_TAIL_CAP,
+    ece_val_ref=ECE_VAL_meta, ks_val=KS_TEST
+)
+LAST_pred = int(pred_last.sum())
+last_idx = np.where(pred_last==1)[0]
+last_tickers = last_block.iloc[last_idx][TICKER_COL].tolist() if LAST_pred>0 else []
+# last_y 합산(보고)
+if LAST_pred>0:
+    y_sum = 0
+    for tk in last_tickers:
+        row=last_y_df.loc[last_y_df['ticker']==tk]
+        if len(row)>0:
+            try: y_sum += int(pd.to_numeric(row['Y'].iloc[0], errors='coerce'))
+            except Exception: pass
+    last_y_display = int(y_sum)
+else:
+    last_y_display = 0
+
+# =============================
+# frontier curvature 샘플(VAL)
+# =============================
+def frontier_curvature_samples(p_soft: np.ndarray) -> List[float]:
+    qs=[0.95,0.97,0.98,0.99,0.995]
+    outs=[]
+    for q in qs:
+        top=np.mean(p_soft[p_soft>=np.quantile(p_soft,q)]) if len(p_soft)>0 else 0.0
+        band_mask=(p_soft>=np.quantile(p_soft,max(0.0,q-0.01))) & (p_soft<np.quantile(p_soft,q))
+        nxt=float(np.mean(p_soft[band_mask])) if band_mask.any() else 0.0
+        outs.append(float(top-nxt))
+    return outs
+
+curv_samples = frontier_curvature_samples(CHOSEN["p_soft"])
+
+# =============================
+# 핵심지표 + VAL/TEST/신뢰도 지표 저장
+# =============================
+metrics: Dict[str, Any] = {}
+# LAST
+metrics["last_pred"] = int(LAST_pred)
+metrics["last_ticker"] = ",".join(last_tickers) if last_tickers else "none"
+metrics["last_y"] = int(last_y_display)
+
+# VAL(채택 프레임)
+metrics["VAL_frame"] = CHOSEN_NAME
+metrics["VAL_model"] = "ens_meta"
+metrics["VAL_calibration_A"] = CAL_NAME_A
+metrics["VAL_calibration_B"] = CAL_NAME_B
+metrics["VAL_thr"] = round(float(CHOSEN["thr"]),6)
+metrics["VAL_PPV"] = round(float(CHOSEN["VAL_ppv"]),6)
+metrics["VAL_sel"] = int(CHOSEN["VAL_sel"])
+metrics["VAL_sharpness"] = round(float(CHOSEN["sharp"]),6)
+metrics["VAL_tie_at_thr"] = int(CHOSEN["tie"])
+metrics["VAL_quality_gate"] = int(gate_ok(CHOSEN))
+metrics["VAL_frontier_curv"] = ",".join([str(round(x,6)) for x in curv_samples])
+
+# Drift
+metrics["PSI_TEST_quant"] = round(float(PSI_TEST_quant),6)
+metrics["PSI_TEST_uniform"] = round(float(PSI_TEST_uni),6)
+metrics["JS_TEST"] = round(float(JS_TEST),6)
+metrics["KS_TEST"]  = round(float(KS_TEST),6)
+metrics["DRIFT_ALERT"] = int(DRIFT_ALERT)
+metrics["q_val_at_thr"] = round(float(q_val_at_thr),6)
+metrics["q_target"] = round(float(q_target),6)
+metrics["q_apply"] = round(float(q_apply),6)
+metrics["SoftFrontier95_k"] = int(SoftF95_k)
+metrics["max_k_allowed"] = int(max_k_allowed)
+metrics["min_k_expected_TEST"] = int(min_k_expected_TEST)
+
+# TEST (A′/B′ 승자)
+metrics["TEST_pred_count"] = int(TEST_pred)
+metrics["TEST_PPV_true"] = (round(float(TEST_PPV_true),6) if TEST_PPV_true==TEST_PPV_true else "n/a")
+metrics["PPV_predicted_TEST_mean"] = round(float(ppv_pred_mean),6)
+metrics["PPV_predicted_TEST_LB"] = round(float(ppv_pred_lb),6)
+metrics["PPV_predicted_TEST_LB_adj"] = round(float(ppv_pred_lb_adj),6)
+metrics["TEST_policy"] = TEST_policy
+metrics["Gate_lambda_chosen"] = float(LAMBDA_CHOSEN)
+metrics["QMAP_gain_used_mid"] = float(qmap_gain_Ap if TEST_policy=="A_prime" else QMAP_GAIN_BASE)
+metrics["QMAP_gain_used_tail"] = float(QMAP_GAIN_TAIL_CAP)
+metrics["TEST_thr_val"] = round(float(dbg_test.get("thr_val", 0.0)),6)
+metrics["TEST_top1_mean"] = round(float(dbg_test.get("top1_mean",0.0)),6)
+metrics["TEST_next1_mean"] = round(float(dbg_test.get("next1_mean",0.0)),6)
+metrics["TEST_sharpness"] = round(float(dbg_test.get("sharpness",0.0)),6)
+metrics["TEST_tie_at_thr"] = int(dbg_test.get("tie_count_at_thr",0))
+metrics["QMAP_resid"] = round(float(dbg_test.get("qmap_resid",0.0)),6)
+metrics["K_best_ladder"] = (int(K_best) if K_best is not None else -1)
+metrics["B_monotone_pass"] = int(B_mono)
+
+# A vs B 보정 유사도(Part1에서 계산)
+try:
+    metrics["VAL_AB_spearman"] = round(float(spAB),6)
+    metrics["VAL_AB_topk_overlap"] = round(float(ovAB),6)
+except Exception:
+    metrics["VAL_AB_spearman"] = "n/a"
+    metrics["VAL_AB_topk_overlap"] = "n/a"
+
+# 신뢰도(VAL 기준)
+metrics["ECE_VAL_meta"] = round(float(ECE_VAL_meta),6)
+metrics["BRIER_VAL_meta"] = round(float(BRIER_VAL_meta),6)
+metrics["PROB_CAP_TEST"] = float(PROB_CAP_TEST)
+metrics["SHARP_MIN_TEST"] = float(SHARPNESS_MIN_TEST)
+metrics["ADOPT_DELTA"] = float(B_ADOPT_DELTA)
+
+# 공통
+metrics["Last_date"] = str(max_date.date())
+metrics["Runtime_sec"] = round(float(time.time()-_t0),3)
+
+summary_df = pd.DataFrame({"항목":list(metrics.keys()), "값":list(metrics.values())})
+
+# VAL 프레임 스코어 테이블
+def score_row(fr):
+    ok, sc = score_val(fr)
+    return {
+        "frame": fr["case"], "ok": int(ok),
+        "score_ppv": round(fr["VAL_ppv"],6), "score_sel": int(fr["VAL_sel"]),
+        "score_sharp": round(fr["sharp"],6), "score_tie": int(fr["tie"]),
+        "thr": round(fr["thr"],6),
+        "tail_auc": round(fr["tail_auc"],6),
+        "reasons": "ok" if ok else "gate_fail"
+    }
+val_score_df = pd.DataFrame([score_row(A), score_row(B), score_row(BASE112)])[["frame","ok","score_ppv","score_sel","score_sharp","score_tie","thr","tail_auc","reasons"]]
+
+# =============================
+# 저장 & 콘솔 요약
+# =============================
+with pd.ExcelWriter(OUT_PATH, engine="xlsxwriter") as w:
+    summary_df.to_excel(w, index=False, sheet_name="summary")
+    val_score_df.to_excel(w, index=False, sheet_name="VAL_FRAME_SCORE_TABLE")
+
+print("\n=== 핵심 요약 ===")
+print(f"VAL    : frame={metrics['VAL_frame']}  PPV={metrics['VAL_PPV']} sel={metrics['VAL_sel']} thr={metrics['VAL_thr']}  sharp={metrics['VAL_sharpness']} tie={metrics['VAL_tie_at_thr']}  tailAUC={A['tail_auc']:.6f}/{B['tail_auc']:.6f}/{BASE112['tail_auc']:.6f}")
+print(f"DRIFT  : PSIq={metrics['PSI_TEST_quant']} PSIu={metrics['PSI_TEST_uniform']} JS={metrics['JS_TEST']} KS={metrics['KS_TEST']} ALERT={metrics['DRIFT_ALERT']}")
+print(f"POLICY : q_val={metrics['q_val_at_thr']} q_target={metrics['q_target']} q_apply={metrics['q_apply']} SoftF95_k={metrics['SoftFrontier95_k']} minK={metrics['min_k_expected_TEST']} maxK={metrics['max_k_allowed']}")
+print(f"TEST   : policy={metrics['TEST_policy']} pred={metrics['TEST_pred_count']}  "
+      f"PPV_true={metrics['TEST_PPV_true']}  PPV_pred_mean={metrics['PPV_predicted_TEST_mean']}  "
+      f"PPV_pred_LB={metrics['PPV_predicted_TEST_LB']}  LB_adj={metrics['PPV_predicted_TEST_LB_adj']}  "
+      f"λ*={metrics['Gate_lambda_chosen']} QMAP(mid/tail)={metrics['QMAP_gain_used_mid']}/{metrics['QMAP_gain_used_tail']}  "
+      f"thr={metrics['TEST_thr_val']} sharp={metrics['TEST_sharpness']} resid={metrics['QMAP_resid']} K_best={metrics['K_best_ladder']} B_mono={metrics['B_monotone_pass']}")
+print(f"SIMIL  : A-B spearman={metrics['VAL_AB_spearman']}  topk_overlap={metrics['VAL_AB_topk_overlap']}")
+print(f"RELIAB : ECE_VAL={metrics['ECE_VAL_meta']}  Brier_VAL={metrics['BRIER_VAL_meta']}  prob_cap={metrics['PROB_CAP_TEST']}  sharp_min={metrics['SHARP_MIN_TEST']}  adoptΔ={metrics['ADOPT_DELTA']}")
+print(f"LAST   : pred={metrics['last_pred']}  ticker={metrics['last_ticker']}  last_y(sum)={metrics['last_y']}")
+print(f"VAL_FRAME_SCORE_TABLE → 엑셀 2번째 시트에 저장됨")
+print(f"Runtime_sec : {metrics['Runtime_sec']}")
+print("=================")
